@@ -1,0 +1,59 @@
+#!/usr/bin/env python3
+"""pre-commit: a secret scanner. It reads the lines the commit adds and stops the commit when one holds a key."""
+import re
+import subprocess
+import sys
+
+RULE = "acme-toy-key"
+PATTERN = re.compile(r"acmetoy_(stg|live)_[A-Za-z0-9]{24}")
+
+
+def allowlist(text):
+    """The allowlist's entries: its lines, stripped, without blank lines and comments."""
+    return {x.strip() for x in (text or "").splitlines() if x.strip() and not x.strip().startswith("#")}
+
+
+def findings(diff, allow):
+    """(path, line, key) of every match in the lines a unified diff (-U0) adds, unless its path or value is allowed."""
+    out, path, line, header = [], None, 0, False
+    for text in diff.splitlines():
+        if text.startswith("--- "):
+            header = True
+            continue
+        if header and text.startswith("+++ "):
+            path = text[6:] if text.startswith("+++ b/") else None
+            header = False
+            continue
+        header = False
+        if text.startswith("@@"):
+            m = re.search(r"\+(\d+)", text)
+            line = int(m.group(1)) if m else 0
+        elif text.startswith("+") and path is not None:
+            for m in PATTERN.finditer(text[1:]):
+                if path not in allow and m.group(0) not in allow:
+                    out.append((path, line, m.group(0)))
+            line += 1
+    return out
+
+
+def main():
+    diff = subprocess.run(["git", "diff", "--cached", "-U0", "--no-color", "--no-ext-diff"], capture_output=True,
+                          text=True).stdout
+    try:
+        allow = allowlist(open(".secretscan-allow").read())
+    except OSError:
+        allow = set()
+    found = findings(diff, allow)
+    if not found:
+        return 0
+    for path, line, key in found:
+        env, body = key.split("_")[1], key.split("_")[2]
+        print(f"secretscan: possible secret in {path}:{line} (rule {RULE}): acmetoy_{env}_{body[:4]}\u2026",
+              file=sys.stderr)
+    print("secretscan: commit blocked. Keep keys out of the repository: read them from the environment or from a local file that git ignores.", file=sys.stderr)
+    print("secretscan: if this is not a secret, add its file path or its value to .secretscan-allow.", file=sys.stderr)
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
